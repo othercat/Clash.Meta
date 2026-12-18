@@ -31,19 +31,24 @@ func (f NetDialerFunc) DialContext(ctx context.Context, network, address string)
 }
 
 type option struct {
-	interfaceName string
-	fallbackBind  bool
-	addrReuse     bool
-	routingMark   int
-	network       int
-	prefer        int
-	tfo           bool
-	mpTcp         bool
-	resolver      resolver.Resolver
-	netDialer     NetDialer
+	interfaceName       string
+	fallbackBind        bool
+	addrReuse           bool
+	routingMark         int
+	network             int
+	prefer              int
+	tfo                 bool
+	mpTcp               bool
+	resolver            resolver.Resolver
+	netDialer           NetDialer
+	failFastIPv6NoRoute bool
 }
 
 type Option func(opt *option)
+
+func WithFailFastIPv6NoRoute() Option {
+	return func(opt *option) { opt.failFastIPv6NoRoute = true }
+}
 
 func WithInterface(name string) Option {
 	return func(opt *option) {

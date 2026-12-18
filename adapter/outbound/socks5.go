@@ -28,6 +28,7 @@ type Socks5 struct {
 }
 
 type Socks5Option struct {
+	Fishport bool `proxy:"x-flclash-phantom,omitempty"`
 	BasicOption
 	Name           string `proxy:"name"`
 	Server         string `proxy:"server"`
@@ -40,6 +41,12 @@ type Socks5Option struct {
 	Fingerprint    string `proxy:"fingerprint,omitempty"`
 	Certificate    string `proxy:"certificate,omitempty"`
 	PrivateKey     string `proxy:"private-key,omitempty"`
+}
+
+type fishportProbeKey struct{}
+
+func WithFishportProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, fishportProbeKey{}, true)
 }
 
 // StreamConnContext implements C.ProxyAdapter
@@ -58,6 +65,12 @@ func (ss *Socks5) StreamConnContext(ctx context.Context, c net.Conn, metadata *C
 		user = &socks5.User{
 			Username: ss.user,
 			Password: ss.pass,
+		}
+		if ss.option.Fishport {
+			user.CheckReply = true
+			if ctx.Value(fishportProbeKey{}) == true {
+				user.Password += ":probe"
+			}
 		}
 	}
 	if _, err := ss.clientHandshakeContext(ctx, c, serializesSocksAddr(metadata), socks5.CmdConnect, user); err != nil {
@@ -157,6 +170,7 @@ func (ss *Socks5) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 // ProxyInfo implements C.ProxyAdapter
 func (ss *Socks5) ProxyInfo() C.ProxyInfo {
 	info := ss.Base.ProxyInfo()
+	info.Fishport = ss.option.Fishport
 	info.DialerProxy = ss.option.DialerProxy
 	return info
 }
@@ -170,6 +184,10 @@ func (ss *Socks5) clientHandshakeContext(ctx context.Context, c net.Conn, addr s
 }
 
 func NewSocks5(option Socks5Option) (*Socks5, error) {
+	// The extended probe protocol is private to the pinned desktop helper.
+	if option.Fishport && (option.Server != "127.0.0.1" || !option.TLS || option.Fingerprint == "" || option.UserName == "" || len(option.Password) < 32 || len(option.Password)+len(":probe") > socks5.MaxAuthLen) {
+		return nil, errors.New("invalid local Phantom endpoint")
+	}
 	var tlsConfig *tls.Config
 	if option.TLS {
 		var err error

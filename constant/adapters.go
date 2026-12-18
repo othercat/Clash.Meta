@@ -110,6 +110,7 @@ type Dialer interface {
 }
 
 type ProxyInfo struct {
+	Fishport     bool
 	XUDP         bool
 	TFO          bool
 	MPTCP        bool

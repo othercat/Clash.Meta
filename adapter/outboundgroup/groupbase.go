@@ -311,7 +311,12 @@ func (gb *GroupBase) healthCheck() {
 		proxyProvider := proxyProvider
 		go func() {
 			defer wg.Done()
-			proxyProvider.HealthCheck()
+			// Dial failures are background work, not a manual API request.
+			if health, ok := proxyProvider.(interface{ AutomaticHealthCheck() }); ok {
+				health.AutomaticHealthCheck()
+			} else {
+				proxyProvider.HealthCheck()
+			}
 		}()
 	}
 

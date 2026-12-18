@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/singledo"
 	"github.com/metacubex/mihomo/common/utils"
@@ -39,30 +40,13 @@ type HealthCheck struct {
 	lastTouch      atomic.TypedValue[time.Time]
 	singleDo       *singledo.Single[struct{}]
 	timeout        time.Duration
-}
-
-func (hc *HealthCheck) process() {
-	ticker := time.NewTicker(hc.interval)
-	go hc.checkAutomatic()
-	for {
-		select {
-		case <-ticker.C:
-			lastTouch := hc.lastTouch.Load()
-			since := time.Since(lastTouch)
-			if !hc.lazy || since < hc.interval {
-				hc.checkAutomatic()
-			} else {
-				log.Debugln("Skip once health check because we are lazy")
-			}
-		case <-hc.ctx.Done():
-			ticker.Stop()
-			return
-		}
-	}
+	automatic      *checkSession
 }
 
 func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+	hc.mu.Lock()
 	hc.proxies = proxies
+	hc.mu.Unlock()
 }
 
 func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
@@ -116,46 +100,69 @@ func (hc *HealthCheck) auto() bool {
 	return hc.interval != 0
 }
 
-func (hc *HealthCheck) touch() {
-	hc.lastTouch.Store(time.Now())
-}
-
 func (hc *HealthCheck) check() {
-	hc.checkWithCoalescing(false)
+	hc.checkWithCoalescing(hc.ctx, hc.singleDo, false, "")
 }
 
 func (hc *HealthCheck) checkAutomatic() {
-	hc.checkWithCoalescing(true)
+	hc.mu.Lock()
+	run := hc.automatic
+	hc.mu.Unlock()
+	if run != nil {
+		hc.runAutomatic(run, "")
+	}
 }
 
-func (hc *HealthCheck) checkWithCoalescing(automatic bool) {
-	if len(hc.proxies) == 0 {
+func (hc *HealthCheck) runAutomatic(run *checkSession, preferred string) {
+	hc.checkWithCoalescing(run.ctx, run.once, true, preferred)
+}
+
+func (hc *HealthCheck) checkWithCoalescing(ctx context.Context, single *singledo.Single[struct{}], automatic bool, preferred string) {
+	hc.mu.Lock()
+	proxies := hc.proxies
+	hc.mu.Unlock()
+	if len(proxies) == 0 || ctx.Err() != nil {
 		return
 	}
 
-	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
-		id := utils.NewUUIDV4().String()
-		log.Debugln("Start New Health Checking {%s}", id)
-		b := new(errgroup.Group)
-		b.SetLimit(10)
-
-		// execute default health check
-		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, hc.url, id, option, automatic)
-
-		// execute extra health check
-		if len(hc.extra) != 0 {
-			for url, option := range hc.extra {
-				hc.execute(b, url, id, option, automatic)
+	_, _, _ = single.Do(func() (struct{}, error) {
+		if preferred != "" {
+			for i, p := range proxies {
+				if p.Name() == preferred {
+					if i > 0 {
+						// Never mutate the provider's shared slice.
+						proxies = append([]C.Proxy(nil), proxies...)
+						proxies[0], proxies[i] = proxies[i], proxies[0]
+					}
+					break
+				}
 			}
 		}
-		_ = b.Wait()
+		id := utils.NewUUIDV4().String()
+		log.Debugln("Start New Health Checking {%s}", id)
+		batch := probeBatch{ctx: ctx, proxies: proxies, automatic: automatic, uid: id}
+		batch.ordinary.SetLimit(adapter.OrdinaryProbeLimit)
+		hc.execute(&batch, hc.url, &extraOption{expectedStatus: hc.expectedStatus})
+		for url, option := range hc.extra {
+			hc.execute(&batch, url, option)
+		}
+		_ = batch.ordinary.Wait()
+		_ = batch.phantom.Wait()
 		log.Debugln("Finish A Health Checking {%s}", id)
 		return struct{}{}, nil
 	})
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption, automatic bool) {
+type probeBatch struct {
+	ctx               context.Context
+	proxies           []C.Proxy
+	automatic         bool
+	uid               string
+	ordinary, phantom errgroup.Group
+}
+
+func (hc *HealthCheck) execute(batch *probeBatch, url string, option *extraOption) {
+	uid := batch.uid
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -176,7 +183,10 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 		}
 	}
 
-	for _, proxy := range hc.proxies {
+	for _, proxy := range batch.proxies {
+		if batch.ctx.Err() != nil || adapter.ProbeSessionFrom(batch.ctx).Stopped() {
+			return
+		}
 		// skip proxies that do not require health check
 		if filterReg != nil {
 			if match, _ := filterReg.MatchString(proxy.Name()); !match {
@@ -185,16 +195,27 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 		}
 
 		p := proxy
-		b.Go(func() error {
-			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
-			defer cancel()
+		if adapter.IsFishport(p) {
+			// Join the desktop queue without consuming any normal
+			// workers. Only profile cancellation, not the HTTP budget, applies here.
+			batch.phantom.Go(func() error {
+				_, _ = p.URLTest(batch.ctx, url, expectedStatus)
+				return nil
+			})
+			continue
+		}
+		batch.ordinary.Go(func() error {
+			ctx := batch.ctx
+			if ctx.Err() != nil {
+				return nil
+			}
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
-			if automatic {
+			if batch.automatic {
 				_, _ = automaticProbes.test(ctx, p, url, expectedStatus, hc.timeout)
 			} else {
-				_, _ = p.URLTest(ctx, url, expectedStatus)
+				_, _ = adapter.Probe(ctx, p, url, expectedStatus, hc.timeout, false)
 			}
-			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
+			log.Debugln("Health Checked, proxy: %s, url: %s, uid: {%s}", p.Name(), url, uid)
 			return nil
 		})
 	}
@@ -217,6 +238,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, 
 	return &HealthCheck{
 		ctx:            ctx,
 		ctxCancel:      cancel,
+		automatic:      newCheckSession(ctx),
 		proxies:        proxies,
 		url:            url,
 		timeout:        time.Duration(timeout) * time.Millisecond,

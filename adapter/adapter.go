@@ -164,11 +164,26 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 // URLTest get the delay for the specified URL
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
+	if IsFishport(p) {
+		return fishportProbes.test(ctx, p, url, expectedStatus)
+	}
+	return Probe(ctx, p, url, expectedStatus, 0, false)
+}
+
+func (p *Proxy) urlTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16], fishport bool) (t uint16, err error) {
 	var satisfied bool
 
+	probeCtx := ctx
 	defer func() {
+		// Stopping the listener or retiring a profile is not a failed route.
+		if probeCtx.Err() == context.Canceled {
+			return
+		}
+		if fishport {
+			err = fishportError(err, satisfied)
+		}
 		if UrlTestHook != nil {
-			UrlTestHook(url, p.Name(), t)
+			UrlTestHook(url, p.Name(), t, err)
 		}
 
 		alive := err == nil
@@ -219,6 +234,14 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		_ = instance.Close()
 	}()
 
+	if fishport {
+		// The helper now has a route. Neither FIFO wait nor a cold route switch
+		// measures the latency of the destination.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		start = time.Now()
+	}
 	req, err := http.NewRequest(http.MethodHead, url, nil)
 	if err != nil {
 		return
@@ -260,7 +283,11 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	_ = resp.Body.Close()
 
-	if unifiedDelay {
+	// A Phantom probe owns one upstream connection. Some endpoints close it
+	// after a valid first HEAD. Never redial the same closed socket or charge
+	// a failed optional warm request to the first measurement.
+	var firstElapsed time.Duration
+	if unifiedDelay && !(fishport && resp.Close) {
 		second := time.Now()
 		var ignoredErr error
 		var secondResp *http.Response
@@ -269,6 +296,8 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			resp = secondResp
 			_ = resp.Body.Close()
 			start = second
+		} else if fishport {
+			firstElapsed = second.Sub(start)
 		} else {
 			if strings.HasPrefix(url, "http://") {
 				log.Errorln("%s failed to get the second response from %s: %v", p.Name(), url, ignoredErr)
@@ -278,7 +307,18 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	}
 
 	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
-	t = uint16(time.Since(start) / time.Millisecond)
+	elapsed := time.Since(start)
+	if firstElapsed > 0 {
+		elapsed = firstElapsed
+	}
+	t = uint16(elapsed / time.Millisecond)
+	if fishport {
+		if !satisfied {
+			t = 0
+		} else if t == 0 {
+			t = 1
+		}
+	}
 	return
 }
 

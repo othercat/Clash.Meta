@@ -101,8 +101,9 @@ const (
 var ErrAuth = errors.New("auth failed")
 
 type User struct {
-	Username string
-	Password string
+	CheckReply bool
+	Username   string
+	Password   string
 }
 
 // ServerHandshake fast-tracks SOCKS initialization to get target address to connect on server side.
@@ -271,6 +272,14 @@ func ClientHandshake(rw io.ReadWriter, addr Addr, command Command, user *User) (
 		return nil, err
 	}
 
+	if user != nil && user.CheckReply {
+		if buf[0] != Version || buf[2] != 0 {
+			return nil, errors.New("invalid SOCKS5 reply")
+		}
+		if buf[1] != 0 {
+			return nil, Error(buf[1])
+		}
+	}
 	return ReadAddr(rw, buf)
 }
 
