@@ -13,6 +13,7 @@ import (
 )
 
 type automaticProbeKey struct {
+	session      *adapter.ProbeSession
 	proxy        C.Proxy
 	url, status  string
 	timeout      time.Duration
@@ -50,12 +51,12 @@ func (g *automaticProbeGroup) test(ctx context.Context, proxy C.Proxy, url strin
 	// outbounds only; dynamic groups must resolve their own current path.
 	switch proxy.Type() {
 	case C.Relay, C.Selector, C.Fallback, C.URLTest, C.LoadBalance:
-		return proxy.URLTest(ctx, url, expected)
+		return adapter.Probe(ctx, proxy, url, expected, timeout, true)
 	}
 	if !reflect.TypeOf(proxy).Comparable() || timeout <= 0 {
-		return proxy.URLTest(ctx, url, expected)
+		return adapter.Probe(ctx, proxy, url, expected, timeout, true)
 	}
-	key := automaticProbeKey{proxy: proxy, url: url, status: expected.String(), timeout: timeout, unifiedDelay: adapter.UnifiedDelay.Load()}
+	key := automaticProbeKey{session: adapter.ProbeSessionFrom(ctx), proxy: proxy, url: url, status: expected.String(), timeout: timeout, unifiedDelay: adapter.UnifiedDelay.Load()}
 	g.mu.Lock()
 	call := g.calls[key]
 	if call == nil {
@@ -63,16 +64,16 @@ func (g *automaticProbeGroup) test(ctx context.Context, proxy C.Proxy, url strin
 		// ordinary independent testing rather than suppressing health checks.
 		if len(g.calls) >= 4096 {
 			g.mu.Unlock()
-			return proxy.URLTest(ctx, url, expected)
+			return adapter.Probe(ctx, proxy, url, expected, timeout, true)
 		}
 		if g.calls == nil {
 			g.calls = make(map[automaticProbeKey]*automaticProbeCall)
 		}
-		probeCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		probeCtx, cancel := context.WithCancel(key.session.Bind(context.Background()))
 		call = &automaticProbeCall{done: make(chan struct{}), cancel: cancel}
 		g.calls[key] = call
 		go func() {
-			delay, err := proxy.URLTest(probeCtx, url, expected)
+			delay, err := adapter.Probe(probeCtx, proxy, url, expected, timeout, true)
 			cancel()
 			g.mu.Lock()
 			call.delay, call.err, call.finished = delay, err, true

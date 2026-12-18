@@ -63,7 +63,7 @@ func (bp *baseProvider) Version() uint32 {
 
 func (bp *baseProvider) Initial() error {
 	if bp.healthCheck.auto() {
-		go bp.healthCheck.process()
+		bp.healthCheck.initialCheck()
 	}
 	return nil
 }
@@ -107,7 +107,7 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	bp.version += 1
 	bp.healthCheck.setProxies(proxies)
 	if bp.healthCheck.auto() {
-		go bp.healthCheck.checkAutomatic()
+		bp.healthCheck.providerUpdated()
 	}
 }
 
