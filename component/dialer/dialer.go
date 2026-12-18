@@ -76,8 +76,11 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 	}
 }
 
-func ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort, options ...Option) (net.PacketConn, error) {
+func ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort, options ...Option) (pc net.PacketConn, err error) {
 	opt := applyOptions(options...)
+	if opt.failFastIPv6NoRoute && rAddrPort.Addr().Unmap().Is6() {
+		defer func() { err = markRouteError(err) }()
+	}
 
 	lc := &net.ListenConfig{}
 	if opt.addrReuse {
@@ -120,9 +123,12 @@ func ListenPacket(ctx context.Context, network, address string, rAddrPort netip.
 	return lc.ListenPacket(ctx, network, address)
 }
 
-func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (net.Conn, error) {
+func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (conn net.Conn, err error) {
 	var address string
 	destination, port = resolver.LookupIP4P(destination, port)
+	if opt.failFastIPv6NoRoute && destination.Unmap().Is6() {
+		defer func() { err = markRouteError(err) }()
+	}
 	address = net.JoinHostPort(destination.String(), port)
 
 	netDialer := opt.netDialer

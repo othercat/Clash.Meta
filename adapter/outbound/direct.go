@@ -12,12 +12,22 @@ import (
 
 type Direct struct {
 	*Base
-	loopBack *loopback.Detector
+	loopBack            *loopback.Detector
+	failFastIPv6NoRoute bool
 }
 
 type DirectOption struct {
 	BasicOption
-	Name string `proxy:"name"`
+	Name                string `proxy:"name"`
+	FailFastIPv6NoRoute bool   `proxy:"fail-fast-ipv6-no-route,omitempty"`
+}
+
+func (d *Direct) DialOptions() []dialer.Option {
+	opts := d.Base.DialOptions()
+	if d.failFastIPv6NoRoute {
+		opts = append(opts, dialer.WithFailFastIPv6NoRoute())
+	}
+	return opts
 }
 
 // DialContext implements C.ProxyAdapter
@@ -77,7 +87,8 @@ func NewDirectWithOption(option DirectOption) *Direct {
 			RoutingMark:  option.RoutingMark,
 			Prefer:       option.IPVersion,
 		}),
-		loopBack: loopback.NewDetector(),
+		loopBack:            loopback.NewDetector(),
+		failFastIPv6NoRoute: option.FailFastIPv6NoRoute,
 	}
 }
 
