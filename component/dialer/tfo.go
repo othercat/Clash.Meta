@@ -4,8 +4,10 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"time"
 
+	"github.com/metacubex/mihomo/component/uplink"
 	"github.com/metacubex/tfo-go"
 )
 
@@ -125,14 +127,20 @@ func (c *tfoConn) WriterReplaceable() bool {
 	return c.Conn != nil
 }
 
-func dialTFO(ctx context.Context, netDialer net.Dialer, network, address string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultTCPTimeout)
+func dialTFO(parent context.Context, netDialer net.Dialer, network, address, iface string, ip netip.Addr) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(uplink.Detached(parent), DefaultTCPTimeout)
 	dialer := tfo.Dialer{Dialer: netDialer, DisableTFO: false}
 	return &tfoConn{
 		dialed: make(chan bool, 1),
 		cancel: cancel,
 		ctx:    ctx,
 		dialFn: func(ctx context.Context, earlyData []byte) (net.Conn, error) {
+			// TFO opens the socket on first Write, not at construction.
+			if p := uplink.ForTCP(network, iface, ip); p != nil {
+				return p.Dial(ctx, func() (net.Conn, error) {
+					return dialer.DialContext(ctx, network, address, earlyData)
+				})
+			}
 			return dialer.DialContext(ctx, network, address, earlyData)
 		},
 	}, nil

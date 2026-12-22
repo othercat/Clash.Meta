@@ -352,6 +352,9 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		}
 		l.defaultInterfaceMonitor = defaultInterfaceMonitor
 		defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
+			if DefaultInterfaceChanged != nil {
+				DefaultInterfaceChanged()
+			}
 			if defaultInterface != nil {
 				log.Warnln("[TUN] default interface changed by monitor, => %s", defaultInterface.Name)
 			} else {

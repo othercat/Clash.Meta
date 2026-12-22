@@ -9,6 +9,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/uplink"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -95,6 +96,15 @@ func TestOrdinaryCancelledProbeDoesNotPoisonHistory(t *testing.T) {
 }
 
 func TestFishportStoppedSessionSkipsQueuedRoutesAndKeepsManualSubscriber(t *testing.T) {
+	testPhantomQueueChange(t, func(s *ProbeSession) { s.Stop() })
+}
+
+func TestCellularTransitionSkipsWiFiPhantomBacklog(t *testing.T) {
+	defer uplink.SetCellular("")
+	testPhantomQueueChange(t, func(*ProbeSession) { uplink.SetCellular("en28") })
+}
+
+func testPhantomQueueChange(t *testing.T, retire func(*ProbeSession)) {
 	var queue fishportQueue
 	var session ProbeSession
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -129,7 +139,7 @@ func TestFishportStoppedSessionSkipsQueuedRoutesAndKeepsManualSubscriber(t *test
 	awaitProbes(t, &queue, 3, 1)
 	go run(ctx, keep)
 	awaitProbes(t, &queue, 3, 2)
-	session.Stop()
+	retire(&session)
 	close(release)
 	cancelled := 0
 	for i := 0; i < 4; i++ {

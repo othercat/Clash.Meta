@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/uplink"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -100,6 +101,17 @@ func (s *probeSlots) release() {
 // Probe starts the per-node timeout after admission. A caller deadline (for
 // example an HTTP request disappearing) still cancels a queued test.
 func Probe(ctx context.Context, proxy C.Proxy, url string, expected utils.IntRanges[uint16], timeout time.Duration, automatic bool) (uint16, error) {
+	link := uplink.Current()
+	if link != nil {
+		if automatic {
+			release, err := link.BeginProbe(ctx)
+			if err != nil {
+				return 0, err
+			}
+			defer release()
+		}
+		ctx = uplink.WithProbe(ctx, automatic)
+	}
 	if IsFishport(proxy) {
 		return proxy.URLTest(ctx, url, expected)
 	}
@@ -110,7 +122,7 @@ func Probe(ctx context.Context, proxy C.Proxy, url string, expected utils.IntRan
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if ProbeSessionFrom(ctx).Stopped() {
+	if ProbeSessionFrom(ctx).Stopped() || automatic && (link != uplink.Current() || link != nil && link.Paused()) {
 		return 0, context.Canceled
 	}
 	if timeout > 0 {
