@@ -146,8 +146,11 @@ func TestAutomaticProbeCancellationTimeoutAndFreshResults(t *testing.T) {
 	var g automaticProbeGroup
 	var calls atomic.Int32
 	stopped := make(chan struct{}, 2)
+	started := make(chan struct{})
 	p := &probeTestProxy{run: func(ctx context.Context) (uint16, error) {
-		calls.Add(1)
+		if calls.Add(1) == 1 {
+			close(started)
+		}
 		<-ctx.Done()
 		stopped <- struct{}{}
 		return 0, ctx.Err()
@@ -156,6 +159,13 @@ func TestAutomaticProbeCancellationTimeoutAndFreshResults(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := g.test(ctx, p, "https://test/", nil, time.Second); done <- err }()
 	waitForProbeWaiters(t, &g, 1)
+	// Registration precedes dispatch. This case tests cancellation of an
+	// already running probe, not cancellation while waiting for admission.
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("probe did not start")
+	}
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
