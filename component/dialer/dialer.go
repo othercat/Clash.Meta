@@ -16,6 +16,7 @@ import (
 	"github.com/metacubex/mihomo/component/keepalive"
 	"github.com/metacubex/mihomo/component/mptcp"
 	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/component/uplink"
 )
 
 const (
@@ -56,6 +57,10 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 	}
 
 	tcpConcurrent := GetTcpConcurrent()
+	// Keep explicit non-cellular bindings out of the mobile address race.
+	if uplink.Current() != nil && opt.interfaceName == "" && strings.HasPrefix(network, "tcp") {
+		opt.interfaceName = DefaultInterface.Load()
+	}
 
 	switch network {
 	case "tcp4", "tcp6", "udp4", "udp6":
@@ -139,6 +144,9 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 		_netDialer := *netDialer.(*net.Dialer)
 		netDialer = &_netDialer // make a copy
 	default:
+		if p := uplink.ForTCP(network, opt.interfaceName, destination); p != nil {
+			return p.Dial(ctx, func() (net.Conn, error) { return netDialer.DialContext(ctx, network, address) })
+		}
 		return netDialer.DialContext(ctx, network, address)
 	}
 
@@ -173,10 +181,13 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 			bindMarkToDialer(opt.routingMark, dialer, network, destination)
 		}
 		if opt.tfo && !DisableTFO {
-			return dialTFO(ctx, *dialer, network, address)
+			return dialTFO(ctx, *dialer, network, address, opt.interfaceName, destination)
 		}
 	}
 
+	if p := uplink.ForTCP(network, opt.interfaceName, destination); p != nil {
+		return p.Dial(ctx, func() (net.Conn, error) { return dialer.DialContext(ctx, network, address) })
+	}
 	return dialer.DialContext(ctx, network, address)
 }
 
@@ -223,6 +234,11 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 	}
 
 	preferIPVersion := opt.prefer
+	if uplink.ForTCP(network, opt.interfaceName, ips[0]) != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+	}
 	fallbackTicker := time.NewTicker(dualStackFallbackTimeout)
 	defer fallbackTicker.Stop()
 
@@ -303,6 +319,9 @@ func parallelDialContext(ctx context.Context, network string, ips []netip.Addr, 
 	}
 	if len(ips) == 1 {
 		return dialContext(ctx, network, ips[0], port, opt)
+	}
+	if uplink.ForTCP(network, opt.interfaceName, ips[0]) != nil {
+		return staggeredDialContext(ctx, network, ips, port, opt)
 	}
 	results := make(chan dialResult)
 	returned := make(chan struct{})

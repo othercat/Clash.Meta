@@ -10,6 +10,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/uplink"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
 )
@@ -60,6 +61,7 @@ type fishportKey struct {
 
 type fishportCall struct {
 	session  *ProbeSession
+	link     *uplink.Policy
 	key      fishportKey
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -126,7 +128,7 @@ func (q *fishportQueue) test(ctx context.Context, p *Proxy, url string, expected
 			return 0, ErrFishportBusy
 		}
 		shared, cancel := context.WithCancel(context.Background())
-		call = &fishportCall{session: session, key: key, ctx: shared, cancel: cancel, expected: expected, done: make(chan struct{})}
+		call = &fishportCall{session: session, link: uplink.Current(), key: key, ctx: shared, cancel: cancel, expected: expected, done: make(chan struct{})}
 		q.calls = append(q.calls, call)
 		if len(q.calls) == 1 {
 			go q.run()
@@ -138,7 +140,9 @@ func (q *fishportQueue) test(ctx context.Context, p *Proxy, url string, expected
 	q.mu.Unlock()
 	// The IPC writer can block. Never hold the queue lock while notifying it.
 	if created && call.queued != nil {
-		if UrlTestHook != nil {
+		// Background subscribers may be dropped on a network transition.
+		// Do not leave a queued indicator behind for a never-started test.
+		if session == nil && UrlTestHook != nil {
 			UrlTestHook(url, p.Name(), 0, FishportQueued)
 		}
 		close(call.queued)
@@ -177,7 +181,10 @@ func (q *fishportQueue) run() {
 			<-call.queued
 		}
 		q.mu.Lock()
-		if call.session.Stopped() {
+		// Do not carry a backlog of automatic route switches from Wi-Fi
+		// onto cellular. A manual subscriber clears session and survives.
+		if call.session.Stopped() || call.session != nil &&
+			(call.link != uplink.Current() || call.link != nil && call.link.Paused()) {
 			call.cancel()
 		}
 		q.mu.Unlock()

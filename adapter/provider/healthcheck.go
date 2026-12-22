@@ -10,6 +10,7 @@ import (
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/singledo"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/uplink"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -41,6 +42,8 @@ type HealthCheck struct {
 	singleDo       *singledo.Single[struct{}]
 	timeout        time.Duration
 	automatic      *checkSession
+	mobileCursor   map[string]int
+	preferred      string
 }
 
 func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
@@ -120,6 +123,9 @@ func (hc *HealthCheck) runAutomatic(run *checkSession, preferred string) {
 func (hc *HealthCheck) checkWithCoalescing(ctx context.Context, single *singledo.Single[struct{}], automatic bool, preferred string) {
 	hc.mu.Lock()
 	proxies := hc.proxies
+	if automatic && preferred == "" && uplink.Current() != nil {
+		preferred = hc.preferred
+	}
 	hc.mu.Unlock()
 	if len(proxies) == 0 || ctx.Err() != nil {
 		return
@@ -140,7 +146,7 @@ func (hc *HealthCheck) checkWithCoalescing(ctx context.Context, single *singledo
 		}
 		id := utils.NewUUIDV4().String()
 		log.Debugln("Start New Health Checking {%s}", id)
-		batch := probeBatch{ctx: ctx, proxies: proxies, automatic: automatic, uid: id}
+		batch := probeBatch{ctx: ctx, proxies: proxies, automatic: automatic, uid: id, preferred: preferred, link: uplink.Current()}
 		batch.ordinary.SetLimit(adapter.OrdinaryProbeLimit)
 		hc.execute(&batch, hc.url, &extraOption{expectedStatus: hc.expectedStatus})
 		for url, option := range hc.extra {
@@ -158,6 +164,8 @@ type probeBatch struct {
 	proxies           []C.Proxy
 	automatic         bool
 	uid               string
+	preferred         string
+	link              *uplink.Policy
 	ordinary, phantom errgroup.Group
 }
 
@@ -183,7 +191,41 @@ func (hc *HealthCheck) execute(batch *probeBatch, url string, option *extraOptio
 		}
 	}
 
+	if batch.automatic && batch.link != nil {
+		// Filter before sampling. Keep the selected path first, then rotate
+		// through alternatives rather than retesting the same three forever.
+		if batch.link.Paused() {
+			return
+		}
+		eligible := batch.proxies
+		if filterReg != nil {
+			eligible = nil
+			for _, p := range batch.proxies {
+				if match, _ := filterReg.MatchString(p.Name()); match {
+					eligible = append(eligible, p)
+				}
+			}
+		}
+		for _, p := range hc.mobileSample(url, eligible, batch.preferred) {
+			if batch.ctx.Err() != nil || adapter.ProbeSessionFrom(batch.ctx).Stopped() ||
+				batch.link != uplink.Current() || batch.link.Paused() {
+				return
+			}
+			// Serialize a provider's sample. Other providers share the same
+			// admission gate. Phantom still owns its own switch queue.
+			if adapter.IsFishport(p) {
+				_, _ = adapter.Probe(batch.ctx, p, url, expectedStatus, hc.timeout, true)
+			} else {
+				_, _ = automaticProbes.test(batch.ctx, p, url, expectedStatus, hc.timeout)
+			}
+		}
+		return
+	}
+
 	for _, proxy := range batch.proxies {
+		if batch.automatic && batch.link != uplink.Current() {
+			return
+		}
 		if batch.ctx.Err() != nil || adapter.ProbeSessionFrom(batch.ctx).Stopped() {
 			return
 		}
@@ -199,6 +241,9 @@ func (hc *HealthCheck) execute(batch *probeBatch, url string, option *extraOptio
 			// Join the desktop queue without consuming any normal
 			// workers. Only profile cancellation, not the HTTP budget, applies here.
 			batch.phantom.Go(func() error {
+				if batch.automatic && batch.link != uplink.Current() {
+					return nil
+				}
 				_, _ = p.URLTest(batch.ctx, url, expectedStatus)
 				return nil
 			})
@@ -206,7 +251,7 @@ func (hc *HealthCheck) execute(batch *probeBatch, url string, option *extraOptio
 		}
 		batch.ordinary.Go(func() error {
 			ctx := batch.ctx
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || batch.automatic && batch.link != uplink.Current() {
 				return nil
 			}
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
@@ -223,6 +268,30 @@ func (hc *HealthCheck) execute(batch *probeBatch, url string, option *extraOptio
 
 func (hc *HealthCheck) close() {
 	hc.ctxCancel()
+}
+
+func (hc *HealthCheck) mobileSample(url string, proxies []C.Proxy, preferred string) []C.Proxy {
+	const size = 3
+	if len(proxies) <= size {
+		return proxies
+	}
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	if hc.mobileCursor == nil {
+		hc.mobileCursor = make(map[string]int)
+	}
+	sample := make([]C.Proxy, 0, size)
+	if preferred != "" && proxies[0].Name() == preferred {
+		sample = append(sample, proxies[0])
+		proxies = proxies[1:]
+	}
+	i := hc.mobileCursor[url] % len(proxies)
+	for len(sample) < size {
+		sample = append(sample, proxies[i])
+		i = (i + 1) % len(proxies)
+	}
+	hc.mobileCursor[url] = i
+	return sample
 }
 
 func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, lazy bool, expectedStatus utils.IntRanges[uint16]) *HealthCheck {

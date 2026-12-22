@@ -13,6 +13,11 @@ type defaultInterfaceFinder struct{}
 
 var DefaultInterfaceFinder control.InterfaceFinder = (*defaultInterfaceFinder)(nil)
 
+// Optional, non-blocking host notification. Installed once before listeners
+// start. The host reads the current native route rather than trusting a
+// potentially obsolete listener's interface name.
+var DefaultInterfaceChanged func()
+
 func (f *defaultInterfaceFinder) Update() error {
 	iface.FlushCache()
 	_, err := iface.Interfaces()

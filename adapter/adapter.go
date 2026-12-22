@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/uplink"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -176,7 +178,7 @@ func (p *Proxy) urlTest(ctx context.Context, url string, expectedStatus utils.In
 	probeCtx := ctx
 	defer func() {
 		// Stopping the listener or retiring a profile is not a failed route.
-		if probeCtx.Err() == context.Canceled {
+		if probeCtx.Err() == context.Canceled || uplink.IsBackground(probeCtx) && errors.Is(err, context.Canceled) {
 			return
 		}
 		if fishport {

@@ -66,6 +66,7 @@ func (hc *HealthCheck) resume(preferred string, selected bool, session *adapter.
 		return
 	}
 	hc.mu.Lock()
+	hc.preferred = preferred
 	run := hc.automatic
 	if run == nil {
 		run = newCheckSession(session.Bind(hc.ctx))
