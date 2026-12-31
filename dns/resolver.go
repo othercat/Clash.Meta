@@ -165,7 +165,14 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 
 	q := m.Question[0]
 	domain := msgToDomain(m)
+	observation := resolver.Observation(ctx)
+	if observation != nil {
+		observation.Begin()
+	}
 	msg, expireTime, hit := getMsgFromCache(r.cache, q)
+	if observation != nil {
+		defer observation.End(hit, hit && expireTime.Before(time.Now()))
+	}
 	if hit {
 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
 		now := time.Now()

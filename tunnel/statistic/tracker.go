@@ -38,7 +38,8 @@ type tcpTracker struct {
 	*TrackerInfo
 	manager *Manager
 
-	pushToManager bool `json:"-"`
+	pushToManager  bool `json:"-"`
+	onFirstPayload func(upload bool)
 }
 
 func (tt *tcpTracker) ID() string {
@@ -49,62 +50,57 @@ func (tt *tcpTracker) Info() *TrackerInfo {
 	return tt.TrackerInfo
 }
 
+// The fast relay uses UnwrapReader/Writer. Observe the same counters as
+// ordinary and buffered I/O without wrapping the connection or inspecting data.
+func (tt *tcpTracker) downloaded(n int64) {
+	if tt.pushToManager {
+		tt.manager.PushDownloaded(tt.Chains().Last(), n)
+	}
+	if tt.DownloadTotal.Add(n) == n && n > 0 && tt.onFirstPayload != nil {
+		tt.onFirstPayload(false)
+	}
+}
+
+func (tt *tcpTracker) uploaded(n int64) {
+	if tt.pushToManager {
+		tt.manager.PushUploaded(tt.Chains().Last(), n)
+	}
+	if tt.UploadTotal.Add(n) == n && n > 0 && tt.onFirstPayload != nil {
+		tt.onFirstPayload(true)
+	}
+}
+
 func (tt *tcpTracker) Read(b []byte) (int, error) {
 	n, err := tt.Conn.Read(b)
-	download := int64(n)
-	if tt.pushToManager {
-		tt.manager.PushDownloaded(tt.Conn.Chains().Last(), download)
-	}
-	tt.DownloadTotal.Add(download)
+	tt.downloaded(int64(n))
 	return n, err
 }
 
 func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 	err = tt.Conn.ReadBuffer(buffer)
-	download := int64(buffer.Len())
-	if tt.pushToManager {
-		tt.manager.PushDownloaded(tt.Chains().Last(), download)
-	}
-	tt.DownloadTotal.Add(download)
+	tt.downloaded(int64(buffer.Len()))
 	return
 }
 
 func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
-	return tt.Conn, []N.CountFunc{func(download int64) {
-		if tt.pushToManager {
-			tt.manager.PushDownloaded(tt.Chains().Last(), download)
-		}
-		tt.DownloadTotal.Add(download)
-	}}
+	return tt.Conn, []N.CountFunc{tt.downloaded}
 }
 
 func (tt *tcpTracker) Write(b []byte) (int, error) {
 	n, err := tt.Conn.Write(b)
-	upload := int64(n)
-	if tt.pushToManager {
-		tt.manager.PushUploaded(tt.Chains().Last(), upload)
-	}
-	tt.UploadTotal.Add(upload)
+	tt.uploaded(int64(n))
 	return n, err
 }
 
 func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
 	upload := int64(buffer.Len())
 	err = tt.Conn.WriteBuffer(buffer)
-	if tt.pushToManager {
-		tt.manager.PushUploaded(tt.Chains().Last(), upload)
-	}
-	tt.UploadTotal.Add(upload)
+	tt.uploaded(upload)
 	return
 }
 
 func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
-	return tt.Conn, []N.CountFunc{func(upload int64) {
-		if tt.pushToManager {
-			tt.manager.PushUploaded(tt.Chains().Last(), upload)
-		}
-		tt.UploadTotal.Add(upload)
-	}}
+	return tt.Conn, []N.CountFunc{tt.uploaded}
 }
 
 func (tt *tcpTracker) Close() error {
@@ -117,6 +113,12 @@ func (tt *tcpTracker) Upstream() any {
 }
 
 func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *tcpTracker {
+	return NewTCPTrackerWithObserver(conn, manager, metadata, rule, uploadTotal, downloadTotal, pushToManager, nil)
+}
+
+// NewTCPTrackerWithObserver reports the first positive byte count in each
+// direction. The upload and download callbacks may run concurrently.
+func NewTCPTrackerWithObserver(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool, observer func(upload bool)) *tcpTracker {
 	metadata.RemoteDst = conn.RemoteDestination()
 
 	tt := &tcpTracker{
@@ -132,7 +134,8 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 			UploadTotal:   atomic.NewInt64(uploadTotal),
 			DownloadTotal: atomic.NewInt64(downloadTotal),
 		},
-		pushToManager: pushToManager,
+		pushToManager:  pushToManager,
+		onFirstPayload: observer,
 	}
 
 	if pushToManager {

@@ -315,6 +315,10 @@ func preHandleMetadata(metadata *C.Metadata) error {
 }
 
 func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
+	return resolveMetadataTraced(metadata, nil)
+}
+
+func resolveMetadataTraced(metadata *C.Metadata, trace *tcpTrace) (proxy C.Proxy, rule C.Rule, err error) {
 	if metadata.SpecialProxy != "" {
 		var exist bool
 		proxy, exist = proxies[metadata.SpecialProxy]
@@ -338,7 +342,15 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 			if !resolved && metadata.Host != "" && !metadata.Resolved() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 				defer cancel()
+				var started time.Time
+				if trace != nil {
+					ctx = trace.dns.Context(ctx)
+					started = time.Now()
+				}
 				ip, err := resolver.ResolveIP(ctx, metadata.Host)
+				if trace != nil {
+					trace.resolved(started, err)
+				}
 				if err != nil {
 					log.Debugln("[DNS] resolve %s error: %s", metadata.Host, err.Error())
 				} else {
@@ -509,8 +521,10 @@ func handleTCPConn(connCtx C.ConnContext) {
 		_ = conn.Close()
 	}(connCtx.Conn())
 
+	trace := startTCPTrace()
 	metadata := connCtx.Metadata()
 	if !metadata.Valid() {
+		trace.finish("invalid", nil)
 		log.Warnln("[Metadata] not valid: %#v", metadata)
 		return
 	}
@@ -535,6 +549,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	// If both trials have failed, we can do nothing but give up
 	if preHandleFailed {
+		trace.finish("mapping_failed", nil)
 		log.Debugln("[Metadata PreHandle] failed to sniff a domain for connection %s --> %s, give up",
 			metadata.SourceDetail(), metadata.RemoteAddress())
 		return
@@ -551,8 +566,15 @@ func handleTCPConn(connCtx C.ConnContext) {
 		}()
 	}
 
-	proxy, rule, err := resolveMetadata(metadata)
+	if trace != nil {
+		trace.beginMatch(metadata)
+	}
+	proxy, rule, err := resolveMetadataTraced(metadata, trace)
+	if trace != nil {
+		trace.matched(proxy, rule)
+	}
 	if err != nil {
+		trace.finish("match_failed", err)
 		log.Warnln("[Metadata] parse failed: %s", err.Error())
 		return
 	}
@@ -573,8 +595,20 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
 	defer cancel()
+	if trace != nil {
+		ctx = trace.dialDNS.Context(ctx)
+		trace.dialing = time.Now()
+	}
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
+		if trace != nil {
+			trace.Attempts++
+			trace.earlyFailed = false
+			trace.attempt = time.Now()
+		}
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
+		if trace != nil {
+			trace.Dial += time.Since(trace.attempt)
+		}
 		if err != nil {
 			return
 		}
@@ -592,10 +626,22 @@ func handleTCPConn(connCtx C.ConnContext) {
 					remoteConn = nil
 				}
 			}()
+			var started time.Time
+			if trace != nil {
+				started = time.Now()
+			}
 			peekMutex.Lock()
 			defer peekMutex.Unlock()
 			peekBytes, _ = conn.Peek(conn.Buffered())
+			if trace != nil {
+				trace.WaitPeek += time.Since(started)
+				started = time.Now()
+			}
 			_, err = remoteConn.Write(peekBytes)
+			if trace != nil {
+				trace.EarlyWrite += time.Since(started)
+				trace.earlyFailed = err != nil
+			}
 			if err != nil {
 				return
 			}
@@ -605,14 +651,26 @@ func handleTCPConn(connCtx C.ConnContext) {
 		}
 		return
 	}, func(err error) {
+		if trace != nil {
+			trace.LastRetry = diagnosticError(err)
+		}
 		logMetadataErr(metadata, rule, proxy, err)
 	})
+	if trace != nil {
+		trace.endDial()
+	}
 	if err != nil {
+		trace.finish("dial_failed", err)
 		return
 	}
 	logMetadata(metadata, rule, remoteConn)
 
-	remoteConn = statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, metadata, rule, int64(peekLen), 0, true)
+	var observe func(bool)
+	if trace != nil {
+		observe = trace.payload
+	}
+	tracker := statistic.NewTCPTrackerWithObserver(remoteConn, statistic.DefaultManager, metadata, rule, int64(peekLen), 0, true, observe)
+	remoteConn = tracker
 	defer func(remoteConn C.Conn) {
 		_ = remoteConn.Close()
 	}(remoteConn)
@@ -621,7 +679,11 @@ func handleTCPConn(connCtx C.ConnContext) {
 	peekMutex.Lock()
 	defer peekMutex.Unlock()
 	_ = conn.SetReadDeadline(time.Time{}) // reset
+	if trace != nil {
+		trace.relay(tracker.ID(), tracker.Chains(), peekLen > 0)
+	}
 	handleSocket(conn, remoteConn)
+	trace.finish("no_reply", nil)
 }
 
 func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err error) {
