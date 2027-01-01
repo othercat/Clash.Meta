@@ -11,6 +11,7 @@ import (
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
 
@@ -90,7 +91,11 @@ func (ss *Socks5) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Co
 		safeConnClose(c, err)
 	}(c)
 
+	finish := dialer.ObserveHandshake(ctx)
 	c, err = ss.StreamConnContext(ctx, c, metadata)
+	if finish != nil {
+		finish()
+	}
 	if err != nil {
 		return nil, err
 	}

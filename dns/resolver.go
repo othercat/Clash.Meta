@@ -37,6 +37,7 @@ type result struct {
 }
 
 type Resolver struct {
+	aliases               aliasHistory
 	ipv6                  bool
 	ipv6Timeout           time.Duration
 	main                  []dnsClient
@@ -152,24 +153,45 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
+	trace := resolver.WakeDNSFrom(ctx)
+	if trace == nil {
+		ctx, trace = resolver.BeginWakeDNS(ctx, m, "internal")
+		if trace != nil {
+			trace.Source("raw")
+			defer func() { trace.Finish("resolved", msg, err) }()
+		}
+	}
+	q := m.Question[0]
+	var attempt *aliasAttempt
+	learn := learnAliases.Load() && len(m.Question) == 1 && q.Qclass == D.ClassINET && (q.Qtype == D.TypeA || q.Qtype == D.TypeAAAA)
+	if learn {
+		defer func() {
+			if err == nil {
+				r.aliases.learn(q, msg)
+			}
+		}()
+	}
 	continueFetch := false
 	defer func() {
+		if attempt != nil && attempt.controlled {
+			return
+		}
 		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 				defer cancel()
-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
+				_, _ = r.exchangeWithoutCache(trace.Refresh().Context(ctx), m, nil) // ignore result, just for putMsgToCache
 			}()
 		}
 	}()
 
-	q := m.Question[0]
 	domain := msgToDomain(m)
 	observation := resolver.Observation(ctx)
 	if observation != nil {
 		observation.Begin()
 	}
 	msg, expireTime, hit := getMsgFromCache(r.cache, q)
+	trace.CacheState(hit, expireTime)
 	if observation != nil {
 		defer observation.End(hit, hit && expireTime.Before(time.Now()))
 	}
@@ -185,21 +207,32 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		}
 		return
 	}
-	return r.exchangeWithoutCache(ctx, m)
+	if learn {
+		attempt = r.aliases.attempt(ctx, q)
+	}
+	return r.exchangeWithoutCache(ctx, m, attempt)
 }
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
-func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, attempt *aliasAttempt) (msg *D.Msg, err error) {
 	q := m.Question[0]
 
+	trace := resolver.WakeDNSFrom(ctx)
 	retryNum := 0
 	retryMax := 3
 	fn := func() (result *D.Msg, err error) {
+		var began time.Time
+		if trace != nil {
+			began = time.Now()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
 		defer cancel()
 		cache := false
 
 		defer func() {
+			if trace != nil {
+				trace.Upstream(began, result, err)
+			}
 			if err != nil {
 				result = &D.Msg{}
 				result.Opcode = retryNum
@@ -226,6 +259,13 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		return
 	}
 
+	var dark *darkRequest
+	if attempt != nil {
+		dark = r.trackDark(ctx, trace)
+		if dark != nil {
+			defer dark.release()
+		}
+	}
 	ch := r.group.DoChan(q.String(), fn)
 
 	var result singleflight.Result[*D.Msg]
@@ -238,6 +278,15 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		case result = <-ch: // maybe ctxDone and chFinish in same time, get DoChan's result as much as possible
 			break
 		default:
+			if merge, _ := dark.timeout(ctx, ctx.Err()); merge {
+				attempt.controlled = true
+				return nil, resolver.ErrTunRetransmission
+			}
+			if attempt != nil && activeAlias.Load() != nil {
+				attempt.controlled = true
+				trace.Finish("retry_budget", nil, ctx.Err())
+				return nil, ctx.Err()
+			}
 			go func() { // start a retrying monitor in background
 				result := <-ch
 				ret, err, shared := result.Val, result.Err, result.Shared
@@ -250,6 +299,46 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	}
 
 	ret, err, shared := result.Val, result.Err, result.Shared
+	if shared && trace != nil {
+		if err != nil {
+			trace.Finish("shared", nil, err)
+		} else {
+			trace.Finish("shared", ret, nil)
+		}
+	}
+	if merge, wait := dark.timeout(ctx, err); merge {
+		attempt.controlled = true
+		return nil, resolver.ErrTunRetransmission
+	} else if wait && shared {
+		// The expired flight is out of the group. Join or run exactly one
+		// ordinary refresh, with the same resolver, policy and cache path.
+		attempt.controlled = true
+		trace.Finish("dark_wait", nil, err)
+		next := r.group.DoChan(q.String(), fn)
+		select {
+		case fresh := <-next:
+			if fresh.Err != nil {
+				trace.Finish("dark_done", nil, fresh.Err)
+				return nil, fresh.Err
+			}
+			if ctx.Err() != nil {
+				trace.Finish("dark_budget", nil, ctx.Err())
+				return nil, ctx.Err()
+			}
+			trace.Finish("dark_done", fresh.Val, nil)
+			return fresh.Val.Copy(), nil
+		case <-ctx.Done():
+			trace.Finish("dark_budget", nil, ctx.Err())
+			return nil, ctx.Err()
+		case <-dark.window.done:
+			trace.Finish("dark_stop", nil, err)
+			return nil, err
+		}
+	}
+	if err != nil && attempt != nil && activeAlias.Load() != nil {
+		attempt.controlled = true
+		return r.retryAlias(ctx, m, attempt, err, trace)
+	}
 	if err != nil && !shared && ret.Opcode < retryMax { // retry
 		r.group.DoChan(q.String(), fn)
 	}
@@ -392,6 +481,10 @@ func (r *Resolver) Invalid() bool {
 func (r *Resolver) ClearCache() {
 	if r != nil && r.cache != nil {
 		r.cache.Clear()
+		if learnAliases.Load() {
+			r.aliases.init()
+			r.aliases.recent.Clear()
+		}
 	}
 }
 

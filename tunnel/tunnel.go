@@ -596,18 +596,24 @@ func handleTCPConn(connCtx C.ConnContext) {
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
 	defer cancel()
 	if trace != nil {
-		ctx = trace.dialDNS.Context(ctx)
+		ctx = trace.sockets.Context(trace.dialDNS.Context(ctx))
 		trace.dialing = time.Now()
 	}
+	firstDial := true
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
 		if trace != nil {
 			trace.Attempts++
 			trace.earlyFailed = false
 			trace.attempt = time.Now()
 		}
+		if firstDial {
+			ctx = dialer.WithWakeRetry(ctx)
+			firstDial = false
+		}
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
 		if trace != nil {
-			trace.Dial += time.Since(trace.attempt)
+			trace.DialEnd = time.Now()
+			trace.Dial += trace.DialEnd.Sub(trace.attempt)
 		}
 		if err != nil {
 			return

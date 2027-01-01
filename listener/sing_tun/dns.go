@@ -30,7 +30,7 @@ func (h *ListenerHandler) ShouldHijackDns(targetAddr netip.AddrPort) bool {
 func (h *ListenerHandler) NewConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
 	if h.ShouldHijackDns(metadata.Destination.AddrPort()) {
 		log.Debugln("[DNS] hijack tcp:%s", metadata.Destination.String())
-		return resolver.RelayDnsConn(ctx, conn, resolver.DefaultDnsReadTimeout)
+		return resolver.RelayTunDNSConn(ctx, conn, resolver.DefaultDnsReadTimeout)
 	}
 	return h.ListenerHandler.NewConnection(ctx, conn, metadata)
 }
@@ -44,7 +44,7 @@ func (h *ListenerHandler) NewPacket(ctx context.Context, key netip.AddrPort, buf
 			RearHeadroom:  network.CalculateRearHeadroom(writer),
 			MTU:           resolver.SafeDnsPacketSize,
 		}
-		go relayDnsPacket(ctx, buffer, rwOptions, metadata.Destination, nil, &writer)
+		go relayDnsPacket(ctx, buffer, rwOptions, metadata.Source.AddrPort(), metadata.Destination, nil, &writer)
 		return
 	}
 	h.ListenerHandler.NewPacket(ctx, key, buffer, metadata, init)
@@ -96,14 +96,14 @@ func (h *ListenerHandler) NewPacketConnection(ctx context.Context, conn network.
 				}
 				return err
 			}
-			go relayDnsPacket(ctx, readBuff, rwOptions, dest, &mutex, &writer)
+			go relayDnsPacket(ctx, readBuff, rwOptions, metadata.Source.AddrPort(), dest, &mutex, &writer)
 		}
 		return nil
 	}
 	return h.ListenerHandler.NewPacketConnection(ctx, conn, metadata)
 }
 
-func relayDnsPacket(ctx context.Context, readBuff *buf.Buffer, rwOptions network.ReadWaitOptions, dest M.Socksaddr, mutex *sync.Mutex, writer *network.PacketWriter) {
+func relayDnsPacket(ctx context.Context, readBuff *buf.Buffer, rwOptions network.ReadWaitOptions, source netip.AddrPort, dest M.Socksaddr, mutex *sync.Mutex, writer *network.PacketWriter) {
 	ctx, cancel := context.WithTimeout(ctx, resolver.DefaultDnsRelayTimeout)
 	defer cancel()
 	inData := readBuff.Bytes()
@@ -112,7 +112,7 @@ func relayDnsPacket(ctx context.Context, readBuff *buf.Buffer, rwOptions network
 	if len(writeBuff.FreeBytes()) < resolver.SafeDnsPacketSize { // only create a new buffer when space don't enough
 		writeBuff = rwOptions.NewPacketBuffer()
 	}
-	msg, err := resolver.RelayDnsPacket(ctx, inData, writeBuff.FreeBytes())
+	msg, report, err := resolver.RelayTunDatagram(ctx, inData, writeBuff.FreeBytes(), source, dest.AddrPort())
 	if writeBuff != readBuff {
 		readBuff.Release()
 	}
@@ -127,10 +127,12 @@ func relayDnsPacket(ctx context.Context, readBuff *buf.Buffer, rwOptions network
 	}
 	conn := *writer
 	if conn == nil {
+		report.Written(net.ErrClosed)
 		writeBuff.Release()
 		return
 	}
 	err = conn.WritePacket(writeBuff, dest) // WritePacket will release writeBuff
+	report.Written(err)
 	if err != nil {
 		writeBuff.Release()
 		return

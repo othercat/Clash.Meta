@@ -51,11 +51,22 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 		network = fmt.Sprintf("%s%d", network, opt.network)
 	}
 
+	window := takeWakeTicket(ctx, network, opt)
 	ips, port, err := parseAddr(ctx, network, address, opt.resolver)
 	if err != nil {
 		return nil, err
 	}
 
+	if window != nil && watching.Load() == window {
+		opt.wake = &wakeRace{w: window}
+		return opt.wake.run(ctx, func(child context.Context) (net.Conn, error) {
+			return dialResolved(child, network, ips, port, opt)
+		})
+	}
+	return dialResolved(ctx, network, ips, port, opt)
+}
+
+func dialResolved(ctx context.Context, network string, ips []netip.Addr, port string, opt option) (net.Conn, error) {
 	tcpConcurrent := GetTcpConcurrent()
 	// Keep explicit non-cellular bindings out of the mobile address race.
 	if uplink.Current() != nil && opt.interfaceName == "" && strings.HasPrefix(network, "tcp") {
@@ -144,10 +155,7 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 		_netDialer := *netDialer.(*net.Dialer)
 		netDialer = &_netDialer // make a copy
 	default:
-		if p := uplink.ForTCP(network, opt.interfaceName, destination); p != nil {
-			return p.Dial(ctx, func() (net.Conn, error) { return netDialer.DialContext(ctx, network, address) })
-		}
-		return netDialer.DialContext(ctx, network, address)
+		return connectSocket(ctx, network, opt.interfaceName, destination, func() (net.Conn, error) { return netDialer.DialContext(ctx, network, address) })
 	}
 
 	dialer := netDialer.(*net.Dialer)
@@ -185,10 +193,12 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 		}
 	}
 
-	if p := uplink.ForTCP(network, opt.interfaceName, destination); p != nil {
-		return p.Dial(ctx, func() (net.Conn, error) { return dialer.DialContext(ctx, network, address) })
+	if opt.wake != nil {
+		return opt.wake.watch(opt.interfaceName, address, destination, func(child context.Context) (net.Conn, error) {
+			return connectSocket(child, network, opt.interfaceName, destination, func() (net.Conn, error) { return dialer.DialContext(child, network, address) })
+		})
 	}
-	return dialer.DialContext(ctx, network, address)
+	return connectSocket(ctx, network, opt.interfaceName, destination, func() (net.Conn, error) { return dialer.DialContext(ctx, network, address) })
 }
 
 func ICMPControl(destination netip.Addr) func(network, address string, conn syscall.RawConn) error {

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 )
@@ -19,6 +20,8 @@ import (
 // or free-form error strings. Keys are comparable only within one capture.
 type TCPDiagnostic struct {
 	Started                                                 time.Time
+	Socket                                                  dialer.SocketTiming
+	DialEnd                                                 time.Time
 	Request, Rule, Outcome, Failure, LastRetry              string
 	Target, Route, Exit                                     uint32
 	Attempts                                                int
@@ -51,6 +54,7 @@ type tcpTrace struct {
 	sink                              *diagnosticSink
 	matching, dialing, attempt, ready time.Time
 	dns, dialDNS                      resolver.DNSObservation
+	sockets                           dialer.SocketObservation
 	upload                            atomic.Int64 // elapsed nanoseconds + 1, zero until first upload
 	reported                          bool         // download side only until Relay has joined both directions
 	earlyFailed                       bool
@@ -144,6 +148,7 @@ func (t *tcpTrace) matched(p C.Proxy, rule C.Rule) {
 func (t *tcpTrace) endDial() {
 	t.RetryWait = time.Since(t.dialing) - t.Dial - t.EarlyWrite - t.WaitPeek
 	t.DialDNS, t.DialCache = t.dialDNS.Snapshot()
+	t.Socket = t.sockets.Snapshot()
 }
 
 func (t *tcpTrace) relay(id string, chain C.Chain, early bool) {
@@ -194,5 +199,16 @@ func (t *tcpTrace) finish(outcome string, err error) {
 			t.FirstReply = wait
 		}
 	}
-	t.sink.report(t.TCPDiagnostic)
+	if t.Socket.Redial == "" {
+		t.sink.report(t.TCPDiagnostic)
+		return
+	}
+	event, sink := t.TCPDiagnostic, t.sink
+	event.Socket.FinishRedial(func(sample dialer.RedialDetail) {
+		if tcpDiagnostics.Load() != sink {
+			return
+		}
+		event.Socket.Fresh = sample
+		sink.report(event)
+	})
 }

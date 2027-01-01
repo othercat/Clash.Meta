@@ -19,7 +19,10 @@ func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
 		return nil, errors.New("at least one question is required")
 	}
 
-	return s.handler(icontext.NewDNSContext(ctx), msg)
+	flow := icontext.NewDNSContext(ctx)
+	answer, err := s.handler(flow, msg)
+	resolver.WakeDNSFrom(ctx).Source(flow.Type())
+	return answer, err
 }
 
 var _ resolver.Service = (*Service)(nil)

@@ -27,16 +27,16 @@ type Server struct {
 
 // ServeDNS implement D.Handler ServeDNS
 func (s *Server) ServeDNS(w D.ResponseWriter, r *D.Msg) {
-	msg, err := s.service.ServeMsg(context.Background(), r)
+	ctx, trace := resolver.BeginWakeDNS(context.Background(), r, "listener")
+	msg, err := s.service.ServeMsg(ctx, r)
 	if err != nil {
 		m := new(D.Msg)
 		m.SetRcode(r, D.RcodeServerFailure)
-		// does not matter if this write fails
-		w.WriteMsg(m)
+		trace.Written(m, err, w.WriteMsg(m))
 		return
 	}
 	msg.Compress = true
-	w.WriteMsg(msg)
+	trace.Written(msg, nil, w.WriteMsg(msg))
 }
 
 func (s *Server) SetService(service resolver.Service) {
